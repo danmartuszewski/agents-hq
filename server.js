@@ -853,13 +853,20 @@ function renderViaSay(item, speakText) {
     const args = [];
     if (voice) args.push('-v', voice);
     if (item.rate) args.push('-r', String(item.rate));
-    args.push('-o', file, '--data-format=LEI16@22050', '--', speakText);
+    // Render to a temp name and rename into place: `say -o` creates the file as
+    // soon as it starts, so writing straight to the cache path would let a
+    // concurrent render see a half-written .wav as a cache hit.
+    const tmp = `${file}.${process.pid}.${Date.now()}.part`;
+    args.push('-o', tmp, '--file-format=WAVE', '--data-format=LEI16@22050', '--', speakText);
+    const fail = () => { try { fs.unlinkSync(tmp); } catch {} resolve(null); };
     let child;
-    try { child = spawn('say', args); } catch { return resolve(null); }
-    child.on('error', () => resolve(null));
+    try { child = spawn('say', args); } catch { return fail(); }
+    child.on('error', fail);
     child.on('exit', (code) => {
-      if (code === 0 && fs.existsSync(file)) { evictCache(); resolve({ file, url }); }
-      else resolve(null);
+      if (code !== 0 || !fs.existsSync(tmp)) return fail();
+      try { fs.renameSync(tmp, file); } catch { return fail(); }
+      evictCache();
+      resolve({ file, url });
     });
   });
 }
@@ -888,7 +895,9 @@ async function renderViaOpenAI(item, speakText) {
     if (!resp.ok) return null;
     const buf = Buffer.from(await resp.arrayBuffer());
     if (!buf.length) return null;
-    fs.writeFileSync(file, buf);
+    const tmp = `${file}.${process.pid}.${Date.now()}.part`;
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, file);   // atomic: never expose a partial file as a cache hit
     openaiCharCount += input.length;
     evictCache();
     return { file, url };
@@ -965,8 +974,15 @@ function broadcastTtsState() { broadcast(ttsSnapshot()); }
 function cleanupAudio() { /* no-op: handled by evictCache */ }
 
 // Summarize + render an item to audio, memoized on the item (used for pre-render).
-async function prepareItem(item) {
-  if (item._prepared) return item._prepared;
+// The in-flight promise is memoized, not just the result: prerenderNext() often
+// starts an item that playNextTts() then asks for before the render finishes,
+// and a second concurrent render would duplicate summarizer/API calls.
+function prepareItem(item) {
+  if (!item._preparing) item._preparing = doPrepareItem(item);
+  return item._preparing;
+}
+
+async function doPrepareItem(item) {
   let speakText = item.text;
   let preview = item.preview;
   if (item.summarize && item.rawText) {
@@ -975,14 +991,13 @@ async function prepareItem(item) {
   }
   const rendered = await withTimeout(renderAudio(item, speakText), 30000);
   if (!rendered) return null;
-  item._prepared = { url: rendered.url, preview, speakText };
-  return item._prepared;
+  return { url: rendered.url, preview, speakText };
 }
 
 // Get the next queued item ready in the background so playback flows without gaps.
 function prerenderNext() {
   const next = ttsQueue[0];
-  if (next && !next._prepared) prepareItem(next).catch(() => {});
+  if (next && !next._preparing) prepareItem(next).catch(() => {});
 }
 
 // Drop an agent's still-queued utterances (not the one playing) — used when the
