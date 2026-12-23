@@ -7,6 +7,7 @@ let currentLayout = localStorage.getItem('agents-hq-layout') || 'isometric';
 let agentLogs = {};       // { agentId: [{ time, oldStatus, newStatus, tool, task }] }
 let agentToolCounts = {}; // { agentId: { toolName: count } }
 let selectedAgentId = null;
+let keyboardSelectedAgentId = null;
 let cachedProjectMap = null;
 let cachedProjectLayout = null;
 
@@ -313,7 +314,7 @@ function computeProjectStats(projectName) {
 
     const logs = agentLogs[id] || [];
     for (const log of logs) {
-      if (log.oldStatus === 'active' && log.newStatus === 'offline') crashCount++;
+      if (log.oldStatus === 'active' && log.newStatus === 'offline' && !log.ended) crashCount++;
     }
   }
 
@@ -345,7 +346,7 @@ function renderProjectStatsHtml(projName) {
   if (stats.topTools.length > 0) {
     const maxCount = stats.topTools[0][1];
     const bars = stats.topTools.map(([name, count]) =>
-      `<span class="pstat-tool-item"><span class="pstat-tool-name">${shortToolName(name)}</span><span class="pstat-tool-bar"><span class="pstat-tool-fill" style="width:${(count / maxCount) * 100}%"></span></span><span class="pstat-tool-count">${count}</span></span>`
+      `<span class="pstat-tool-item"><span class="pstat-tool-name">${esc(shortToolName(name))}</span><span class="pstat-tool-bar"><span class="pstat-tool-fill" style="width:${(count / maxCount) * 100}%"></span></span><span class="pstat-tool-count">${count}</span></span>`
     ).join('');
     html += `<span class="project-tools-row">${bars}</span>`;
   }
@@ -376,7 +377,7 @@ function sortAgents(agents) {
   return [...agents].sort((a, b) => {
     const sa = agentStates[a.agentId] || { status: 'offline' };
     const sb = agentStates[b.agentId] || { status: 'offline' };
-    return (statusOrder[sa.status] || 2) - (statusOrder[sb.status] || 2)
+    return (statusOrder[sa.status] ?? 2) - (statusOrder[sb.status] ?? 2)
       || a.agentType.localeCompare(b.agentType);
   });
 }
@@ -442,21 +443,36 @@ document.getElementById('cleanup-btn').addEventListener('click', (e) => {
   document.getElementById('layout-dropdown').classList.remove('open');
 });
 
+const CLEANUP_ACTIONS = {
+  'offline-agents': { url: '/api/cleanup/offline-agents', done: 'Offline agents removed' },
+  'offline-projects': { url: '/api/cleanup/offline-projects', done: 'Inactive projects removed' },
+  'reset-all': { url: '/api/reset', done: 'Everything removed', confirm: 'Click again to remove everything' }
+};
+
 document.querySelectorAll('.cleanup-option[data-action]').forEach(opt => {
+  const action = CLEANUP_ACTIONS[opt.dataset.action];
+  const label = opt.textContent;
+  let armedTimer = null;
+  const disarm = () => {
+    clearTimeout(armedTimer);
+    armedTimer = null;
+    opt.textContent = label;
+  };
   opt.addEventListener('click', async (e) => {
     e.stopPropagation();
+    if (action.confirm && !armedTimer) {
+      opt.textContent = action.confirm;
+      armedTimer = setTimeout(disarm, 4000);
+      return;
+    }
+    disarm();
     document.getElementById('cleanup-dropdown').classList.remove('open');
-    const action = opt.dataset.action;
     try {
-      if (action === 'offline-agents') {
-        await fetch('/api/cleanup/offline-agents', { method: 'POST' });
-      } else if (action === 'offline-projects') {
-        await fetch('/api/cleanup/offline-projects', { method: 'POST' });
-      } else if (action === 'reset-all') {
-        await fetch('/api/reset', { method: 'POST' });
-      }
+      const res = await fetch(action.url, { method: 'POST' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      voiceToast(action.done);
     } catch (err) {
-      // silently ignore
+      voiceToast(`Cleanup failed: ${err.message}`);
     }
   });
 });
@@ -567,16 +583,70 @@ async function refreshKeyStatus() {
   } catch {}
 }
 
+// The dialog currently on top, if any.
+function openDialog() {
+  return ['output-modal', 'shortcuts-overlay', 'settings-modal']
+    .map(id => document.getElementById(id))
+    .find(el => el && el.classList.contains('open')) || null;
+}
+
+// Keep Tab inside the open dialog.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab') return;
+  const dialog = openDialog();
+  if (!dialog) return;
+  const items = [...dialog.querySelectorAll('button, a[href], input, select, iframe, [tabindex="0"]')]
+    .filter(el => !el.disabled && el.offsetParent !== null);
+  if (items.length === 0) { e.preventDefault(); return; }
+  const first = items[0], last = items[items.length - 1];
+  if (!dialog.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+  else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
+
+// The menu entries and settings toggles are plain divs: make them reachable and
+// operable from the keyboard, and expose their state to assistive tech.
+(function initOptionAccessibility() {
+  const sync = (el) => {
+    if (el.getAttribute('role') !== 'button') {
+      el.setAttribute('aria-checked', String(el.classList.contains('selected') || el.classList.contains('active')));
+    }
+  };
+  const observer = new MutationObserver(list => list.forEach(m => sync(m.target)));
+  document.querySelectorAll('.cleanup-option, .layout-option, .theme-option, .settings-btn').forEach(el => {
+    el.tabIndex = 0;
+    el.setAttribute('role',
+      el.querySelector('.check-mark') ? 'checkbox'
+      : el.matches('.layout-option, .theme-option, .auto-clean-option, .notify-sound-option') ? 'radio'
+      : 'button');
+    sync(el);
+    observer.observe(el, { attributes: true, attributeFilter: ['class'] });
+    el.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      e.stopPropagation();
+      el.click();
+    });
+  });
+})();
+
+let settingsTrigger = null;
 function openSettings() {
   const m = document.getElementById('settings-modal');
   if (!m) return;
   ['theme-dropdown', 'cleanup-dropdown', 'layout-dropdown'].forEach(id => document.getElementById(id)?.classList.remove('open'));
+  settingsTrigger = document.activeElement;
   m.classList.add('open');
+  document.getElementById('settings-close')?.focus();
   if (typeof populateVoiceSelect === 'function') populateVoiceSelect();
   if (typeof renderTtsProjects === 'function') renderTtsProjects();
   refreshKeyStatus();
 }
-function closeSettings() { document.getElementById('settings-modal')?.classList.remove('open'); }
+function closeSettings() {
+  document.getElementById('settings-modal')?.classList.remove('open');
+  if (settingsTrigger && settingsTrigger.isConnected) settingsTrigger.focus();
+  settingsTrigger = null;
+}
 
 document.getElementById('notify-btn').addEventListener('click', (e) => {
   e.stopPropagation();
@@ -811,7 +881,6 @@ document.querySelectorAll('.layout-option').forEach(opt => {
 
 function switchLayout(name) {
   currentLayout = name;
-  keyboardSelectedIndex = -1;
   localStorage.setItem('agents-hq-layout', name);
 
   // Update options + button label
@@ -846,12 +915,15 @@ function renderCurrentLayout() {
 // ============================================================
 // Empty State
 // ============================================================
+const EMPTY_HINT = 'Start a Claude Code session with the hooks installed (see INSTALL.md)';
 function drawEmptyState(ctx, W, H, tv) {
   ctx.fillStyle = tv.textDim;
   ctx.font = '14px "JetBrains Mono", monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText('Waiting for agents...', W / 2, H / 2);
+  ctx.fillText('Waiting for agents...', W / 2, H / 2 - 10);
+  ctx.font = '11px "JetBrains Mono", monospace';
+  ctx.fillText(EMPTY_HINT, W / 2, H / 2 + 14);
 }
 
 // ============================================================
@@ -990,6 +1062,16 @@ function drawSphere(ctx, sx, sy, r, color, abbrev, status, agentId) {
   ctx.fillText(abbrev, sx, sy + 1);
 
   ctx.restore();
+
+  if (agentId && agentId === keyboardSelectedAgentId) {
+    ctx.save();
+    ctx.strokeStyle = getThemeVars().accent;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r + 4, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
 
   // Attention red dot (top-right) — agent is waiting on user input mid-task.
   const aState = agentId ? agentStates[agentId] : null;
@@ -1196,15 +1278,19 @@ function draw3DScene() {
   drawMinimap(ctx, W, H, layout, cx, cy);
 }
 
+let particlesDrawnAt = 0;
 function drawParticles(ctx, W, H, tv) {
   const now = Date.now();
+  // Speeds are per 60fps frame; scale so the drift doesn't depend on frame rate.
+  const frames = Math.min(6, (now - particlesDrawnAt) / (1000 / 60));
+  particlesDrawnAt = now;
   for (const p of particles) {
     const flicker = 0.5 + 0.5 * Math.sin(now * 0.001 + p.phase);
     ctx.fillStyle = `rgba(${tv.particle}, ${p.alpha * flicker})`;
     ctx.beginPath();
     ctx.arc(p.x * W, p.y * H, p.size * flicker, 0, Math.PI * 2);
     ctx.fill();
-    p.y -= p.speed;
+    p.y -= p.speed * frames;
     if (p.y < -0.05) { p.y = 1.05; p.x = Math.random(); }
   }
 }
@@ -1271,8 +1357,26 @@ function drawMinimap(ctx, W, H, layout, cx, cy) {
   ctx.restore();
 }
 
+// ---- Frame pacing ----
+// The canvas views only pulse and drift while nobody touches them, which 20fps
+// covers. Dragging, zooming, keys and message animations get the full rate.
+const AMBIENT_FRAME_MS = 50;
+let lastFrameAt = 0;
+let fullRateUntil = 0;
+['pointerdown', 'pointermove', 'wheel', 'touchmove', 'keydown'].forEach(type => {
+  window.addEventListener(type, () => { fullRateUntil = performance.now() + 600; }, { passive: true });
+});
+
+function frameDue(now) {
+  const fullRate = now < fullRateUntil || (currentLayout === 'graph' && messageAnimations.length > 0);
+  if (!fullRate && now - lastFrameAt < AMBIENT_FRAME_MS - 4) return false;
+  lastFrameAt = now;
+  return true;
+}
+
 // ---- Public API for layout system ----
 function renderIsometric() {
+  lastFrameAt = 0;   // resizing clears the canvas
   isoCanvas.width = isoCanvas.parentElement.clientWidth;
   isoCanvas.height = isoCanvas.parentElement.clientHeight;
 }
@@ -1281,8 +1385,8 @@ function updateIsometric() {
   // No-op: draw3DScene runs every frame and reads agentStates directly
 }
 
-function animateIso() {
-  if (currentLayout === 'isometric') draw3DScene();
+function animateIso(now) {
+  if (currentLayout === 'isometric' && frameDue(now)) draw3DScene();
   requestAnimationFrame(animateIso);
 }
 
@@ -1457,7 +1561,7 @@ function renderList() {
 
   const filtered = getFilteredAgents();
   if (filtered.length === 0 && agentRegistry.length === 0) {
-    body.innerHTML = '<div class="list-empty-state">Waiting for agents...</div>';
+    body.innerHTML = `<div class="list-empty-state">Waiting for agents...<br><small>${EMPTY_HINT}</small></div>`;
     return;
   }
   if (filtered.length === 0) {
@@ -1480,7 +1584,7 @@ function renderList() {
     const isCollapsed = collapsedProjects.has(projName);
     const truncated = projName.length > 30 ? projName.substring(0, 28) + '..' : projName;
     const arrow = isCollapsed ? '\u25b6' : '\u25bc';
-    header.innerHTML = `<span class="collapse-arrow">${arrow}</span> ${truncated.toUpperCase()} <span class="project-agent-count">(${projectAgents.length})</span>${isCollapsed ? '' : '<br>' + renderProjectStatsHtml(projName)}`;
+    header.innerHTML = `<span class="collapse-arrow">${arrow}</span> ${esc(truncated.toUpperCase())} <span class="project-agent-count">(${projectAgents.length})</span>${isCollapsed ? '' : '<br>' + renderProjectStatsHtml(projName)}`;
     header.title = projName;
     header.style.cursor = 'pointer';
     header.addEventListener('click', () => {
@@ -1495,39 +1599,17 @@ function renderList() {
     for (const agent of projectAgents) {
       const state = agentStates[agent.agentId] || { status: 'offline' };
       const row = document.createElement('div');
-      const attn = isAwaitingAttention(state);
-      row.className = `list-row ${state.status}${attn ? ' awaiting-user' : ''}`;
       row.id = `list-agent-${agent.agentId}`;
-
-      const timeSince = state.lastActivity ? getTimeSince(state.lastActivity) : '\u2014';
-      const taskText = state.currentTask ? esc(state.currentTask) : '\u2014';
-      const toolHtml = state.currentTool ? `<span class="tool-badge" title="${esc(state.currentTool)}">${esc(shortToolName(state.currentTool))}</span>` : '\u2014';
-      const displayName = esc(getDisplayName(agent));
-
-      const attnBadge = attn
-        ? `<span class="attn-badge" title="${esc(state.awaitingMessage || 'Waiting on user input')}">${SVG_WARN_SM} ATTN</span>`
-        : '';
-      row.innerHTML = `
-        <span class="list-col col-status"><span class="status-dot"></span><span class="status-text">${state.status}</span>${attnBadge}</span>
-        <span class="list-col col-agent"><span class="agent-abbr" style="background:${esc(agent.color)}">${esc(agent.abbreviation)}</span>${displayName}</span>
-        <span class="list-col col-type">${esc(agent.agentType)}</span>
-        <span class="list-col col-task"><span class="task-text" title="${taskText}">${taskText}</span></span>
-        <span class="list-col col-tool">${toolHtml}</span>
-        <span class="list-col col-time"><span class="time-text">${timeSince}</span></span>
-      `;
+      fillListRow(row, agent, state);
       attachAgentClick(row, agent.agentId);
       body.appendChild(row);
     }
   }
   applyTtsAgentMarkers();
+  applyKeyboardSelection();
 }
 
-function updateList(agentId) {
-  const row = document.getElementById(`list-agent-${agentId}`);
-  if (!row) { renderList(); return; }
-  const agent = getAgentById(agentId);
-  if (!agent) return;
-  const state = agentStates[agentId] || { status: 'offline' };
+function fillListRow(row, agent, state) {
   const attn = isAwaitingAttention(state);
   row.className = `list-row ${state.status}${attn ? ' awaiting-user' : ''}`;
 
@@ -1547,6 +1629,16 @@ function updateList(agentId) {
     <span class="list-col col-tool">${toolHtml}</span>
     <span class="list-col col-time"><span class="time-text">${timeSince}</span></span>
   `;
+}
+
+function updateList(agentId) {
+  const row = document.getElementById(`list-agent-${agentId}`);
+  if (!row) { renderList(); return; }
+  const agent = getAgentById(agentId);
+  if (!agent) return;
+  const state = agentStates[agentId] || { status: 'offline' };
+  fillListRow(row, agent, state);
+  applyKeyboardSelection();
   row.classList.add('list-row-flash');
   setTimeout(() => row.classList.remove('list-row-flash'), 1000);
 }
@@ -1560,7 +1652,7 @@ function renderCards() {
 
   const filtered = getFilteredAgents();
   if (filtered.length === 0 && agentRegistry.length === 0) {
-    container.innerHTML = '<div class="cards-empty-state">Waiting for agents...</div>';
+    container.innerHTML = `<div class="cards-empty-state">Waiting for agents...<br><small>${EMPTY_HINT}</small></div>`;
     return;
   }
   if (filtered.length === 0) {
@@ -1583,7 +1675,7 @@ function renderCards() {
     const isCollapsed = collapsedProjects.has(projName);
     const truncated = projName.length > 30 ? projName.substring(0, 28) + '..' : projName;
     const arrow = isCollapsed ? '\u25b6' : '\u25bc';
-    header.innerHTML = `<span class="collapse-arrow">${arrow}</span> ${truncated.toUpperCase()} <span class="project-agent-count">(${projectAgents.length})</span>${isCollapsed ? '' : '<br>' + renderProjectStatsHtml(projName)}`;
+    header.innerHTML = `<span class="collapse-arrow">${arrow}</span> ${esc(truncated.toUpperCase())} <span class="project-agent-count">(${projectAgents.length})</span>${isCollapsed ? '' : '<br>' + renderProjectStatsHtml(projName)}`;
     header.title = projName;
     header.style.cursor = 'pointer';
     header.addEventListener('click', () => {
@@ -1602,6 +1694,7 @@ function renderCards() {
     }
   }
   applyTtsAgentMarkers();
+  applyKeyboardSelection();
 }
 
 function createCard(agent, state) {
@@ -1646,7 +1739,7 @@ function updateCards(agentId) {
   const state = agentStates[agentId] || { status: 'offline' };
   const old = document.getElementById(`card-agent-${agentId}`);
   const card = createCard(agent, state);
-  if (old) old.replaceWith(card);
+  if (old) { old.replaceWith(card); applyKeyboardSelection(); }
   else renderCards();
 }
 
@@ -1685,8 +1778,8 @@ function buildAgentTree() {
   // Sort children by status then type
   const statusOrder = { active: 0, idle: 1, offline: 2 };
   const sortNodes = (nodes) => nodes.sort((a, b) => {
-    const sa = statusOrder[a.state.status] || 2;
-    const sb = statusOrder[b.state.status] || 2;
+    const sa = statusOrder[a.state.status] ?? 2;
+    const sb = statusOrder[b.state.status] ?? 2;
     return sa - sb || a.agent.agentType.localeCompare(b.agent.agentType);
   });
 
@@ -1755,7 +1848,7 @@ function renderTree() {
 
   const filtered = getFilteredAgents();
   if (filtered.length === 0 && agentRegistry.length === 0) {
-    container.innerHTML = '<div class="tree-empty-state">Waiting for agents...</div>';
+    container.innerHTML = `<div class="tree-empty-state">Waiting for agents...<br><small>${EMPTY_HINT}</small></div>`;
     return;
   }
   if (filtered.length === 0) {
@@ -1763,11 +1856,18 @@ function renderTree() {
     return;
   }
 
-  const { roots, orphans } = buildAgentTree();
+  const tree = buildAgentTree();
   const pm = buildProjectMap();
   const projects = Object.keys(pm).sort();
 
+  // While searching, keep the matches plus the parents that lead to them.
   const filteredIds = new Set(filtered.map(a => a.agentId));
+  const prune = (nodes) => nodes.filter(n => {
+    n.children = prune(n.children);
+    return filteredIds.has(n.agent.agentId) || n.children.length > 0;
+  });
+  const roots = prune(tree.roots);
+  const orphans = prune(tree.orphans);
 
   for (const projName of projects) {
     const projRoots = roots.filter(n => n.agent.project === projName);
@@ -1779,7 +1879,7 @@ function renderTree() {
     const truncated = projName.length > 30 ? projName.substring(0, 28) + '..' : projName;
     const arrow = isCollapsed ? '\u25b6' : '\u25bc';
     const agentCount = agentRegistry.filter(a => a.project === projName).length;
-    header.innerHTML = `<span class="collapse-arrow">${arrow}</span> ${truncated.toUpperCase()} <span class="project-agent-count">(${agentCount})</span>`;
+    header.innerHTML = `<span class="collapse-arrow">${arrow}</span> ${esc(truncated.toUpperCase())} <span class="project-agent-count">(${agentCount})</span>`;
     header.addEventListener('click', () => {
       if (collapsedProjects.has(projName)) collapsedProjects.delete(projName);
       else collapsedProjects.add(projName);
@@ -1803,6 +1903,7 @@ function renderTree() {
       renderTreeNode(orphan, 0, container);
     }
   }
+  applyKeyboardSelection();
 }
 
 function updateTree(agentId) {
@@ -2105,12 +2206,13 @@ function drawTimeline() {
 }
 
 function renderTimeline() {
+  lastFrameAt = 0;   // resizing clears the canvas
   tlCanvas.width = tlCanvas.parentElement.clientWidth;
   tlCanvas.height = tlCanvas.parentElement.clientHeight;
 }
 
-function animateTimeline() {
-  if (currentLayout === 'timeline') drawTimeline();
+function animateTimeline(now) {
+  if (currentLayout === 'timeline' && frameDue(now)) drawTimeline();
   requestAnimationFrame(animateTimeline);
 }
 
@@ -2539,13 +2641,14 @@ function drawGraph() {
 }
 
 function renderGraph() {
+  lastFrameAt = 0;   // resizing clears the canvas
   graphCanvas.width = graphCanvas.parentElement.clientWidth;
   graphCanvas.height = graphCanvas.parentElement.clientHeight;
   initGraphNodes();
 }
 
-function animateGraph() {
-  if (currentLayout === 'graph') drawGraph();
+function animateGraph(now) {
+  if (currentLayout === 'graph' && frameDue(now)) drawGraph();
   requestAnimationFrame(animateGraph);
 }
 
@@ -2729,6 +2832,15 @@ function closeAgentDetail() {
   document.getElementById('sidebar-global').classList.add('active');
 }
 
+// After the registry is replaced: refresh the open panel, or close it if its
+// agent is gone. An open output popup is left alone (closing it would cancel a
+// dictation); the panel then closes together with the popup.
+function syncAgentDetail() {
+  if (!selectedAgentId) return;
+  if (getAgentById(selectedAgentId)) renderAgentDetail();
+  else if (!outputPopupOpen()) closeAgentDetail();
+}
+
 function renderAgentDetail() {
   if (!selectedAgentId) return;
   const agent = getAgentById(selectedAgentId);
@@ -2759,7 +2871,6 @@ function renderAgentDetail() {
   const timeSince = state.lastActivity ? getTimeSince(state.lastActivity) : '\u2014';
   const uptime = state.sessionStart ? getTimeSince(state.sessionStart).replace(' ago', '') : '\u2014';
   const taskText = state.currentTask || 'None';
-  const toolText = state.currentTool || '\u2014';
   const eventCount = logs.length;
 
   // Richer task display from toolDetail
@@ -2773,6 +2884,7 @@ function renderAgentDetail() {
          <div class="detail-attn-title">${SVG_WARN_SM} AWAITING USER INPUT</div>
          <div class="detail-attn-msg">${esc(state.awaitingMessage || 'Claude is waiting on you.')}</div>
          ${state.awaitingSince ? `<div class="detail-attn-since">since ${getTimeSince(state.awaitingSince)}</div>` : ''}
+         <button class="attn-dismiss" data-agent-id="${esc(selectedAgentId)}">Dismiss</button>
        </div>`
     : '';
   let speakSection = '';
@@ -2957,6 +3069,7 @@ function closeOutputPopup() {
   outputPopupAgentId = null;
   outputPopupHistoryView = null;
   modal.classList.remove('open');
+  if (selectedAgentId && !getAgentById(selectedAgentId)) closeAgentDetail();
   const t = outputPopupTrigger;
   outputPopupTrigger = null;
   if (t && t.isConnected) t.focus();
@@ -3356,9 +3469,33 @@ function drawSparkline(canvas, agentId, windowMs) {
   }
 }
 
+// The server keeps each agent's event log and tool counts; mirror them so the
+// panel, stats and sparklines are right even when fast updates were merged.
+// Returns false for agents without a log (states written by report-status.sh).
+function loadAgentHistory(agentId, state) {
+  if (state.toolCounts) agentToolCounts[agentId] = { ...state.toolCounts };
+  if (!state.eventLog || state.eventLog.length === 0) return false;
+  const events = state.eventLog.filter(e => e.newStatus);   // 'attention' entries carry no status
+  agentLogs[agentId] = events.slice(-100).reverse().map(e => ({
+    timeStr: e.time ? new Date(e.time).toLocaleTimeString() : '',
+    oldStatus: e.oldStatus || 'offline',
+    newStatus: e.newStatus,
+    tool: e.tool || null,
+    task: e.task || null,
+    ended: !!e.ended
+  }));
+  const cutoff = Date.now() - 10 * 60 * 1000;   // sparklines show the last few minutes
+  agentToolTimeline[agentId] = events
+    .filter(e => e.tool)
+    .map(e => ({ time: new Date(e.time).getTime(), tool: e.tool }))
+    .filter(e => e.time >= cutoff)
+    .sort((a, b) => a.time - b.time);
+  return true;
+}
+
 function recordAgentEvent(agentId, oldStatus, newStatus, tool, task) {
   if (!agentLogs[agentId]) agentLogs[agentId] = [];
-  const timeStr = `${Math.floor((Date.now() - (window._startTime || Date.now())) / 1000)}s`;
+  const timeStr = new Date().toLocaleTimeString();
   agentLogs[agentId].unshift({ timeStr, oldStatus, newStatus, tool, task });
   if (agentLogs[agentId].length > 100) agentLogs[agentId].length = 100;
 
@@ -3375,8 +3512,6 @@ function recordAgentEvent(agentId, oldStatus, newStatus, tool, task) {
       agentToolTimeline[agentId].shift();
     }
   }
-
-  if (selectedAgentId === agentId) renderAgentDetail();
 }
 
 function attachAgentClick(el, agentId) {
@@ -3428,7 +3563,7 @@ function getTimeSince(isoDate) {
 }
 
 function addLogEntry(agentId, oldStatus, newStatus, tool) {
-  const timeStr = `${Math.floor((Date.now() - (window._startTime || Date.now())) / 1000)}s`;
+  const timeStr = new Date().toLocaleTimeString();
   const agent = getAgentById(agentId);
   const agentName = agent ? getDisplayName(agent) : `@${agentId}`;
 
@@ -3444,7 +3579,7 @@ function addLogEntry(agentId, oldStatus, newStatus, tool) {
 
 // Phase 2: Message log entry
 function addMessageLogEntry(msg) {
-  const timeStr = `${Math.floor((Date.now() - (window._startTime || Date.now())) / 1000)}s`;
+  const timeStr = new Date().toLocaleTimeString();
   const fromAgent = getAgentById(msg.fromId);
   const fromName = fromAgent ? getDisplayName(fromAgent) : `@${msg.fromId}`;
   const toName = msg.toId || 'all';
@@ -3505,7 +3640,9 @@ function logNotification(agentId, agentName, reason, detail, marker = '🔔', re
 }
 
 function notifyAgentEvent(agentId, agentName, oldStatus, newStatus) {
-  const isCrash = oldStatus === 'active' && newStatus === 'offline';
+  const lastEvent = (agentLogs[agentId] || [])[0];
+  const endedNormally = !!lastEvent && lastEvent.newStatus === 'offline' && lastEvent.ended;
+  const isCrash = oldStatus === 'active' && newStatus === 'offline' && !endedNormally;
   if (isCrash) {
     if (!notifyFlags.crashes && !notifyFlags.status) return;
   } else {
@@ -3947,12 +4084,17 @@ function renderTtsProjects() {
     e.stopPropagation();
     const val = keyInput ? keyInput.value : '';
     try {
-      await fetch('/api/config/keys', {
+      const res = await fetch('/api/config/keys', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ openai: val })
       });
-    } catch {}
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      // Keep the field as typed so the user can retry.
+      if (keyStatus) { keyStatus.textContent = `Not saved: ${err.message}`; keyStatus.classList.remove('set'); }
+      return;
+    }
     if (keyInput) keyInput.value = '';          // never keep the secret in the field
-    if (keyStatus) { keyStatus.textContent = 'Saved ✓'; keyStatus.classList.add('saved'); }
+    if (keyStatus) { keyStatus.textContent = val.trim() ? 'Saved ✓' : 'Key removed'; keyStatus.classList.add('saved'); }
     populateVoiceSelect();                       // engine may have switched to OpenAI → refresh voices
     setTimeout(() => { if (keyStatus) keyStatus.classList.remove('saved'); refreshKeyStatus(); }, 1300);
   });
@@ -4539,6 +4681,7 @@ function voiceToast(text) {
   if (!el) {
     el = document.createElement('div');
     el.id = 'voice-toast';
+    el.setAttribute('role', 'status');
     document.body.appendChild(el);
   }
   el.textContent = text;
@@ -4672,10 +4815,19 @@ async function setVoiceEnabled(on) {
 function dismissVoiceStale(agentId) {
   fetch(`/api/agent/${encodeURIComponent(agentId)}/voice-stale-dismiss`, { method: 'POST' }).catch(() => {});
 }
-// Event delegation for the dismiss button inside the detail panel.
+function dismissAttention(agentId) {
+  clearAttentionGrace(agentId);
+  fetch(`/api/agent/${encodeURIComponent(agentId)}/attention-dismiss`, { method: 'POST' })
+    .then(r => r.json())
+    .then(r => { if (!r.ok) throw new Error(); })
+    .catch(() => voiceToast('Could not dismiss the alert'));
+}
+// Event delegation for the dismiss buttons inside the detail panel.
 document.addEventListener('click', (e) => {
   const btn = e.target.closest && e.target.closest('.voice-stale-dismiss');
   if (btn) { e.stopPropagation(); dismissVoiceStale(btn.dataset.agentId); }
+  const attn = e.target.closest && e.target.closest('.attn-dismiss');
+  if (attn) { e.stopPropagation(); dismissAttention(attn.dataset.agentId); }
 });
 
 document.getElementById('voice-mic-btn')?.addEventListener('click', (e) => { e.stopPropagation(); toggleVoiceRecording(); });
@@ -4815,12 +4967,25 @@ setInterval(() => {
 // ============================================================
 // WebSocket
 // ============================================================
+let connLostTimer = null;
+let reconnectDelay = 250;
+function setConnectionLost(lost) {
+  clearTimeout(connLostTimer);
+  connLostTimer = null;
+  const el = document.getElementById('conn-status');
+  if (!el) return;
+  if (!lost) { el.textContent = ''; return; }
+  // Short grace period so a quick server restart doesn't flash a warning.
+  connLostTimer = setTimeout(() => { el.textContent = 'DISCONNECTED - RETRYING'; }, 1000);
+}
+
 function connect() {
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${protocol}//${location.host}`);
 
   ws.onopen = () => {
-    window._startTime = Date.now();
+    setConnectionLost(false);
+    reconnectDelay = 250;
     // The server disarms auto-reply when its last tab disconnects (and on
     // restart) — forget what we told it so registerAutoReply() re-sends.
     voiceAutoReplyRegistered = false;
@@ -4841,19 +5006,9 @@ function connect() {
       // Restore persisted per-agent event logs and tool counts
       agentLogs = {};
       agentToolCounts = {};
+      agentToolTimeline = {};
       for (const [id, state] of Object.entries(agentStates)) {
-        if (state.eventLog && state.eventLog.length > 0) {
-          agentLogs[id] = state.eventLog.map(e => ({
-            timeStr: e.time ? new Date(e.time).toLocaleTimeString() : '0s',
-            oldStatus: e.oldStatus || 'offline',
-            newStatus: e.newStatus || 'offline',
-            tool: e.tool || null,
-            task: e.task || null
-          })).reverse();
-        }
-        if (state.toolCounts) {
-          agentToolCounts[id] = { ...state.toolCounts };
-        }
+        loadAgentHistory(id, state);
       }
 
       // Restore persisted global activity log
@@ -4896,6 +5051,7 @@ function connect() {
       invalidateLayout();
       renderCurrentLayout();
       updateStats();
+      syncAgentDetail();
     }
 
     if (msg.type === 'config_update') {
@@ -4903,6 +5059,7 @@ function connect() {
       invalidateLayout();
       renderCurrentLayout();
       updateStats();
+      syncAgentDetail();
       renderTtsProjects();
     }
 
@@ -4922,50 +5079,17 @@ function connect() {
     // Retroactive subagent tool history from transcript parsing
     if (msg.type === 'subagent_tools') {
       const agentId = msg.agentId;
-      const tools = msg.tools || [];
-      if (!agentToolCounts[agentId]) agentToolCounts[agentId] = {};
-      if (!agentToolTimeline[agentId]) agentToolTimeline[agentId] = [];
-      if (!agentLogs[agentId]) agentLogs[agentId] = [];
-
-      for (const entry of tools) {
-        const tool = entry.tool;
-        const ts = entry.timestamp ? new Date(entry.timestamp).getTime() : Date.now();
-
-        // Tool counts
-        agentToolCounts[agentId][tool] = (agentToolCounts[agentId][tool] || 0) + 1;
-
-        // Timeline for sparklines
-        agentToolTimeline[agentId].push({ time: ts, tool });
-
-        // Event log
-        agentLogs[agentId].push({
-          timeStr: new Date(ts).toLocaleTimeString(),
-          oldStatus: 'active',
-          newStatus: 'active',
-          tool,
-          task: entry.detail ? entry.detail.summary : ''
-        });
-      }
-
-      // Sort timeline by time
-      agentToolTimeline[agentId].sort((a, b) => a.time - b.time);
-      // Reverse logs so newest first
-      agentLogs[agentId].sort((a, b) => 0); // keep insertion order, newest last from transcript
-      agentLogs[agentId].reverse();
-      if (agentLogs[agentId].length > 100) agentLogs[agentId].length = 100;
+      const tools = msg.tools || [];   // counts and events arrive with the state update
 
       // Add a summary log entry to global activity log
       const agentInfo = getAgentById(agentId);
       const name = agentInfo ? getDisplayName(agentInfo) : agentId.substring(0, 8);
-      const timeStr = `${Math.floor((Date.now() - (window._startTime || Date.now())) / 1000)}s`;
+      const timeStr = new Date().toLocaleTimeString();
       const entry = document.createElement('div');
       entry.className = 'log-entry';
       entry.innerHTML = `<span class="time">${timeStr}</span> <span class="marker">[T]</span> <span class="agent-ref" data-agent-id="${esc(agentId)}">${esc(name)}</span> <span class="transition">${tools.length} tools from transcript</span>`;
       activityLogEl.insertBefore(entry, activityLogEl.firstChild);
       while (activityLogEl.children.length > 50) activityLogEl.removeChild(activityLogEl.lastChild);
-
-      if (selectedAgentId === agentId) renderAgentDetail();
-      updateStats();
     }
 
     if (msg.type === 'tts') {
@@ -5031,15 +5155,10 @@ function connect() {
         if (typeof voiceToast === 'function') voiceToast(`⚠ ${proj}'s terminal replied without seeing your voice messages`);
       }
 
+      const hasHistory = loadAgentHistory(agentId, agent);
       if (oldStatus !== agent.status || oldState.currentTool !== agent.currentTool) {
         addLogEntry(agentId, oldStatus, agent.status, agent.currentTool);
-        recordAgentEvent(agentId, oldStatus, agent.status, agent.currentTool, agent.currentTask);
-      }
-
-      // Record tool timeline entry for sparklines
-      if (agent.currentTool && agent.currentTool !== oldState.currentTool) {
-        if (!agentToolTimeline[agentId]) agentToolTimeline[agentId] = [];
-        agentToolTimeline[agentId].push({ time: Date.now(), tool: agent.currentTool });
+        if (!hasHistory) recordAgentEvent(agentId, oldStatus, agent.status, agent.currentTool, agent.currentTask);
       }
 
       // Record tool duration
@@ -5096,10 +5215,15 @@ function connect() {
       agentStates[agentId] = agent;
       updateView(agentId);
       updateStats();
+      if (selectedAgentId === agentId) renderAgentDetail();
     }
   };
 
-  ws.onclose = () => setTimeout(connect, 2000);
+  ws.onclose = () => {
+    if (!connLostTimer) setConnectionLost(true);
+    setTimeout(connect, reconnectDelay);
+    reconnectDelay = Math.min(2000, reconnectDelay * 2);
+  };
 }
 
 // Fallback color palette for client-side temporary entries
@@ -5112,31 +5236,50 @@ const TYPE_COLORS = [
 // ============================================================
 // Keyboard Shortcuts
 // ============================================================
-let keyboardSelectedIndex = -1;
+// Agents in the order the current view shows them.
+const ROW_SELECTORS = { list: '.list-row', cards: '.agent-card', tree: '.tree-node' };
 
-function getNavigableAgents() {
-  return sortAgents(getFilteredAgents());
+function getNavigableAgentIds() {
+  const selector = ROW_SELECTORS[currentLayout];
+  if (selector) {
+    return [...document.querySelectorAll(`#view-${currentLayout} ${selector}`)]
+      .map(el => el.id.replace(/^(list|card|tree)-agent-/, ''));
+  }
+  // Canvas views: grouped by project, like the timeline rows.
+  const agents = sortAgents(getFilteredAgents());
+  return Object.keys(buildProjectMap()).sort()
+    .flatMap(p => agents.filter(a => a.project === p))
+    .map(a => a.agentId);
 }
 
-function setKeyboardSelection(index) {
+function applyKeyboardSelection(scroll) {
+  const selector = ROW_SELECTORS[currentLayout];
+  if (!selector) return;   // canvas views draw their own ring
   document.querySelectorAll('.keyboard-selected').forEach(el => el.classList.remove('keyboard-selected'));
-  const agents = getNavigableAgents();
-  if (agents.length === 0) { keyboardSelectedIndex = -1; return; }
-  keyboardSelectedIndex = ((index % agents.length) + agents.length) % agents.length;
-  const agentId = agents[keyboardSelectedIndex].agentId;
+  if (!keyboardSelectedAgentId) return;
+  const prefix = currentLayout === 'cards' ? 'card' : currentLayout;
+  const el = document.getElementById(`${prefix}-agent-${keyboardSelectedAgentId}`);
+  if (!el) return;
+  el.classList.add('keyboard-selected');
+  if (scroll) el.scrollIntoView({ block: 'nearest' });
+}
 
-  if (currentLayout === 'list') {
-    const row = document.getElementById(`list-agent-${agentId}`);
-    if (row) { row.classList.add('keyboard-selected'); row.scrollIntoView({ block: 'nearest' }); }
-  } else if (currentLayout === 'cards') {
-    const card = document.getElementById(`card-agent-${agentId}`);
-    if (card) { card.classList.add('keyboard-selected'); card.scrollIntoView({ block: 'nearest' }); }
-  }
+function moveKeyboardSelection(step) {
+  const ids = getNavigableAgentIds();
+  if (ids.length === 0) { keyboardSelectedAgentId = null; return; }
+  const at = ids.indexOf(keyboardSelectedAgentId);
+  const next = at === -1 ? (step > 0 ? 0 : ids.length - 1) : (at + step + ids.length) % ids.length;
+  keyboardSelectedAgentId = ids[next];
+  applyKeyboardSelection(true);
 }
 
 function toggleShortcutsOverlay() {
   document.getElementById('shortcuts-overlay').classList.toggle('open');
 }
+
+document.getElementById('shortcuts-overlay').addEventListener('click', (e) => {
+  if (e.target.id === 'shortcuts-overlay') toggleShortcutsOverlay();
+});
 
 function cycleTheme() {
   const themes = [...document.querySelectorAll('.theme-option[data-theme]')].map(el => el.dataset.theme);
@@ -5146,7 +5289,7 @@ function cycleTheme() {
 }
 
 document.addEventListener('keydown', (e) => {
-  const isInput = e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA';
+  const isInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName);
   const overlayOpen = document.getElementById('shortcuts-overlay').classList.contains('open');
 
   if (e.key === 'Escape') {
@@ -5156,7 +5299,15 @@ document.addEventListener('keydown', (e) => {
     if (outputPopupOpen()) { closeOutputPopup(); return; }   // topmost reading surface first
     if (overlayOpen) { toggleShortcutsOverlay(); return; }
     if (document.getElementById('settings-modal')?.classList.contains('open')) { closeSettings(); return; }
-    if (isInput) { e.target.blur(); e.target.value = ''; searchFilter = ''; renderCurrentLayout(); return; }
+    if (isInput) {
+      // Clear only the field that has focus, through its own input handler.
+      if (e.target.id === 'agent-search' || e.target.id === 'agent-log-filter') {
+        e.target.value = '';
+        e.target.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      e.target.blur();
+      return;
+    }
     if (selectedAgentId) { closeAgentDetail(); return; }
     document.getElementById('theme-dropdown').classList.remove('open');
     document.getElementById('cleanup-dropdown').classList.remove('open');
@@ -5171,6 +5322,9 @@ document.addEventListener('keydown', (e) => {
   }
 
   if (isInput) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;   // leave browser/OS shortcuts alone
+  // Behind a dialog only the voice controls stay live.
+  if (openDialog() && !['m', 'p', 'v'].includes(e.key)) return;
 
   if (e.key === '1') { switchLayout('isometric'); return; }
   if (e.key === '2') { switchLayout('list'); return; }
@@ -5193,18 +5347,18 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === 'j' || e.key === 'ArrowDown') {
     e.preventDefault();
-    setKeyboardSelection(keyboardSelectedIndex + 1);
+    moveKeyboardSelection(1);
     return;
   }
   if (e.key === 'k' || e.key === 'ArrowUp') {
     e.preventDefault();
-    setKeyboardSelection(keyboardSelectedIndex - 1);
+    moveKeyboardSelection(-1);
     return;
   }
   if (e.key === 'Enter') {
-    const agents = getNavigableAgents();
-    if (keyboardSelectedIndex >= 0 && keyboardSelectedIndex < agents.length) {
-      openAgentDetail(agents[keyboardSelectedIndex].agentId);
+    if (e.target.closest?.('button, a, [role]')) return;   // the focused control handles Enter itself
+    if (keyboardSelectedAgentId && getNavigableAgentIds().includes(keyboardSelectedAgentId)) {
+      openAgentDetail(keyboardSelectedAgentId);
     }
     return;
   }
@@ -5213,12 +5367,15 @@ document.addEventListener('keydown', (e) => {
 // ============================================================
 // Init
 // ============================================================
-window.addEventListener('resize', renderCurrentLayout);
+// Fires for window resizes and when the header wraps or the sidebar changes.
+new ResizeObserver(() => {
+  if (!ROW_SELECTORS[currentLayout]) renderCurrentLayout();
+}).observe(document.getElementById('grid-area'));
 
 switchLayout(currentLayout);
-animateIso();
-animateGraph();
-animateTimeline();
+requestAnimationFrame(animateIso);
+requestAnimationFrame(animateGraph);
+requestAnimationFrame(animateTimeline);
 connect();
 updateMuteUI();
 updateUnlockHint();

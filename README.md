@@ -44,7 +44,7 @@ Press `?` to see all shortcuts. The main ones:
 
 - `1`-`6` switch views (HQ, List, Cards, Graph, Tree, Timeline)
 - `/` focuses the search box, `Esc` clears it or closes panels
-- `j`/`k` or arrow keys cycle through agents, `Enter` opens the detail panel
+- `j`/`k` or arrow keys move through agents in the order shown on screen, `Enter` opens the detail panel
 - `t` cycles the color theme, `r` resets the camera in HQ/Graph
 - `p` pauses/resumes the spoken voice queue, `m` mutes/unmutes the voice (do-not-disturb)
 - `v` pauses/resumes [voice input](#voice-input-optional-off-by-default) (does nothing unless voice input is on). One press, or the mic-slash header button, discards any open mic and stops hands-free reply windows from opening, without touching spoken output. For when someone walks into the room and you start talking to *them*, not the model.
@@ -308,6 +308,17 @@ Add hooks to `~/.claude/settings.json` so every Claude Code session reports to t
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/agents-hq/.claude/hooks/agent-tracker.js PostToolUseFailure"
+          }
+        ]
+      }
+    ],
     "SubagentStart": [
       {
         "matcher": "",
@@ -379,21 +390,24 @@ If you only want tracking for one project, add the same hooks to that project's 
 
 - `PreToolUse` - fires before a tool runs. Updates the current tool and extracts details (file paths, commands, search patterns, message recipients).
 - `PostToolUse` - fires after a tool finishes. Clears the tool indicator and records duration.
+- `PostToolUseFailure` - the same for a tool that failed. Without it, a failed tool stays shown as running until the next event.
 - `SubagentStart` - agent appears on the dashboard as active.
-- `SubagentStop` - agent goes offline. The hook parses the subagent's transcript to extract all tool calls made during its lifetime, since PreToolUse/PostToolUse don't fire for subagent processes.
+- `SubagentStop` - agent goes offline. The hook also sends the tool calls from the subagent's transcript, used when none were reported live (see below).
 - `Notification` - fires when Claude needs the user (tool-permission prompt or idle wait). Combined with `Stop`, the dashboard classifies the signal as either **attention** (red dot, beep — permission/question mid-task) or **finished** (green dot, silent — idle wait after the turn ended). Main-session only — Claude Code does not fire this for subagents.
 - `Stop` - fires when Claude finishes responding. Marks the agent as "turn finished" so a follow-up `Notification` is treated as an idle wait rather than a real ask.
-- `UserPromptSubmit` - fires when the user submits a new prompt. Clears the awaiting and finished flags. `PreToolUse` also clears them, so this hook is optional but recommended for snappier UI.
+- `UserPromptSubmit` - fires when the user submits a new prompt. Marks the session active and clears the awaiting and finished flags. Without it, a session only shows as active once it uses a tool.
 
 Main sessions (no `agent_id`) are tracked via `session_id` and show as type `lead`. Subagents use `agent_id` directly.
 
 ### Subagent tool tracking
 
-Claude Code's PreToolUse and PostToolUse hooks only fire for the main session, not subagents. To work around this, the tracker parses the subagent's transcript file (`agent_transcript_path` from the SubagentStop event) when the subagent finishes. It extracts tool names, timestamps, and details retroactively, so the dashboard gets the full tool history after the subagent completes.
+Claude Code fires PreToolUse and PostToolUse inside subagents too, so their tools show up live. As a fallback, the tracker parses the subagent's transcript file (`agent_transcript_path` from the SubagentStop event) when the subagent finishes. If no tools were reported live, the dashboard fills in the history from it.
 
 ### Timeouts
 
 No activity for 60 seconds marks an agent idle. After 5 minutes it goes offline.
+
+An agent waiting for your permission is the exception: it stays on the board with its alert until you respond. If you closed that session instead, click **Dismiss** in the agent's detail panel, and the normal timeouts apply again.
 
 ### Custom dashboard URL
 
@@ -409,9 +423,9 @@ When agents use `SendMessage`, the dashboard captures the recipient, message typ
 
 ## Search and notifications
 
-The search box filters agents across all views by ID, type, project, or current task. In HQ view, non-matching agents are dimmed.
+The search box filters agents across all views by ID, type, project, or current task. In HQ view, non-matching agents are dimmed. Tree view also keeps the parents of matching agents.
 
-If an active agent drops offline unexpectedly (skipping idle), the dashboard plays a beep and sends a desktop notification. The mute button in the header disables both.
+If an active agent drops offline unexpectedly (skipping idle, and not because a subagent finished), the dashboard plays a beep and sends a desktop notification. The mute button in the header disables both.
 
 ## Try it without Claude Code
 

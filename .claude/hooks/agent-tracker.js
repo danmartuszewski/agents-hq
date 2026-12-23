@@ -50,23 +50,29 @@ function parseTranscriptTools(transcriptPath) {
   });
 }
 
+// Tool inputs (MCP tools especially) can hold anything; summaries need text.
+function asText(v) {
+  if (v === undefined || v === null) return '';
+  return typeof v === 'string' ? v : JSON.stringify(v);
+}
+
 function extractToolDetail(toolName, toolInput) {
   if (!toolName) return { summary: '', meta: {} };
 
   switch (toolName) {
     case 'SendMessage': {
-      const recipient = toolInput.recipient || toolInput.target_agent_id || '';
+      const recipient = asText(toolInput.to || toolInput.recipient || toolInput.target_agent_id);
       const msgType = toolInput.type || 'message';
-      const content = (toolInput.content || '').substring(0, 300);
-      const summary = toolInput.summary || content.substring(0, 80);
+      const content = asText(toolInput.message || toolInput.content).substring(0, 300);
+      const summary = asText(toolInput.summary) || content.substring(0, 80);
       return {
         summary: `${msgType} -> ${recipient}: ${summary}`.substring(0, 120),
         meta: { recipient, msgType, content, summary }
       };
     }
     case 'TaskCreate': {
-      const subject = (toolInput.subject || '').substring(0, 100);
-      const desc = (toolInput.description || '').substring(0, 200);
+      const subject = asText(toolInput.subject).substring(0, 100);
+      const desc = asText(toolInput.description).substring(0, 200);
       return {
         summary: `Create: ${subject}`.substring(0, 120),
         meta: { subject, description: desc }
@@ -81,19 +87,19 @@ function extractToolDetail(toolName, toolInput) {
       };
     }
     case 'Read': {
-      const fp = toolInput.file_path || '';
+      const fp = asText(toolInput.file_path);
       return { summary: fp.substring(0, 120), meta: { file_path: fp } };
     }
     case 'Write': {
-      const fp = toolInput.file_path || '';
+      const fp = asText(toolInput.file_path);
       return { summary: `Write ${fp}`.substring(0, 120), meta: { file_path: fp } };
     }
     case 'Edit': {
-      const fp = toolInput.file_path || '';
+      const fp = asText(toolInput.file_path);
       return { summary: `Edit ${fp}`.substring(0, 120), meta: { file_path: fp } };
     }
     case 'Bash': {
-      const cmd = (toolInput.command || '').substring(0, 120);
+      const cmd = asText(toolInput.command).substring(0, 120);
       return { summary: cmd, meta: { command: cmd } };
     }
     case 'Grep': {
@@ -116,19 +122,19 @@ function extractToolDetail(toolName, toolInput) {
       const url = toolInput.url || '';
       return { summary: `Fetch: ${url}`.substring(0, 120), meta: { url } };
     }
+    case 'Agent':
     case 'Task': {
       const desc = toolInput.description || toolInput.prompt || '';
       return { summary: `Subagent: ${desc}`.substring(0, 120), meta: { description: desc } };
     }
     default: {
-      const fallback = (
+      const fallback = asText(
         toolInput.command ||
         toolInput.pattern ||
         toolInput.file_path ||
         toolInput.query ||
         toolInput.prompt ||
-        toolInput.description ||
-        ''
+        toolInput.description
       ).substring(0, 120);
       return { summary: fallback, meta: {} };
     }
@@ -236,6 +242,7 @@ process.stdin.on('end', () => {
         currentTool: toolName,
         currentTask: detail.summary || undefined,
         toolDetail: detail,
+        toolUseId: data.tool_use_id,
         hookEvent: 'PreToolUse',
         cwd,
         sessionId
@@ -246,10 +253,13 @@ process.stdin.on('end', () => {
     }
 
     case 'PostToolUse':
+    case 'PostToolUseFailure':   // a failed tool is just as finished
       body = {
         status: 'active',
         currentTool: null,
         toolName,
+        toolUseId: data.tool_use_id,
+        durationMs: data.duration_ms,   // excludes time spent waiting for permission
         hookEvent: 'PostToolUse',
         cwd,
         sessionId
@@ -272,6 +282,8 @@ process.stdin.on('end', () => {
 
     case 'UserPromptSubmit':
       body = {
+        status: 'active',   // shows the session at once, even for replies that use no tools
+        currentTool: null,
         awaitingUser: false,
         hookEvent: 'UserPromptSubmit',
         cwd,
@@ -284,6 +296,7 @@ process.stdin.on('end', () => {
     case 'Stop':
       body = {
         hookEvent: 'Stop',
+        currentTool: null,
         finishedMessage,
         cwd,
         sessionId

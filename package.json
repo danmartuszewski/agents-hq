@@ -3,14 +3,17 @@
   "version": "1.0.0",
   "description": "Real-time AI agent team visualization dashboard",
   "main": "server.js",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "start": "node server.js",
     "simulate": "node scripts/simulate.js"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.104.2",
-    "chokidar": "^4.0.3",
-    "express": "^4.21.2",
-    "ws": "^8.18.0"
+    "@anthropic-ai/sdk": "^1.25.0",
+    "chokidar": "^6.0.1",
+    "express": "^5.3.0",
+    "ws": "^8.23.4"
   }
 }

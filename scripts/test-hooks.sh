@@ -2,7 +2,7 @@
 # Extended test of the hook integration - simulates a realistic multi-agent session.
 # Run this while the dashboard server is running.
 
-DASHBOARD_URL="${AGENTS_HQ_URL:-http://localhost:3000}"
+DASHBOARD_URL="${AGENTS_HQ_URL:-http://localhost:3141}"
 HOOKS="$(dirname "$0")/../.claude/hooks/agent-tracker.js"
 
 CWD_1="/home/user/projects/my-api"

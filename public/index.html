@@ -6,13 +6,17 @@
   <title>Agents HQ - Live</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="style.css">
+  <!-- Loaded without blocking the first paint; falls back to Courier New -->
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;700&display=swap" media="print" onload="this.media='all'">
 </head>
 <body>
   <div id="header">
     <span class="title">AGENTS HQ - LIVE</span>
     <div id="team-stats" class="team-stats">[ 0 ACTIVE | 0 IDLE | 0 OFFLINE | 0 TOTAL ]</div>
+    <div id="conn-status" role="status"></div>
     <div id="controls">
-      <input type="text" id="agent-search" placeholder="Search agents..." autocomplete="off" spellcheck="false">
+      <input type="text" id="agent-search" placeholder="Search agents..." aria-label="Search agents" autocomplete="off" spellcheck="false">
       <div id="tts-switcher" style="display:none">
         <button id="tts-indicator" title="Voice queue — click to view"></button>
         <div id="tts-queue-panel"></div>
@@ -49,7 +53,7 @@
         </div>
       </div>
       <div id="theme-switcher">
-        <button id="theme-btn" title="Theme"><span class="swatch"></span></button>
+        <button id="theme-btn" title="Theme" aria-label="Theme"><span class="swatch"></span></button>
         <div id="theme-dropdown">
           <div class="theme-option active" data-theme="neon"><span class="swatch" style="background:#00e5ff"></span> Neon Abyss</div>
           <div class="theme-option" data-theme="matrix"><span class="swatch" style="background:#3aff7f"></span> Matrix</div>
@@ -125,7 +129,7 @@
       <!-- Agent detail panel (shown on click) -->
       <div id="sidebar-agent" class="sidebar-panel">
         <div class="sidebar-title">
-          <button id="agent-detail-back" class="detail-back-btn">&larr;</button>
+          <button id="agent-detail-back" class="detail-back-btn" aria-label="Back to activity log">&larr;</button>
           <span id="agent-detail-title">AGENT</span>
         </div>
         <div id="agent-detail-content">
@@ -149,7 +153,7 @@
             <div class="detail-section-title detail-log-header">
               <span>EVENT LOG</span>
               <div class="detail-log-filter-wrap">
-                <input type="text" id="agent-log-filter" class="detail-log-filter" placeholder="filter..." autocomplete="off" spellcheck="false">
+                <input type="text" id="agent-log-filter" class="detail-log-filter" aria-label="Filter event log" placeholder="filter..." autocomplete="off" spellcheck="false">
                 <button type="button" id="agent-log-filter-clear" class="detail-log-filter-clear" title="Clear filter" aria-label="Clear filter">×</button>
               </div>
             </div>
@@ -160,7 +164,7 @@
     </div>
   </div>
 
-  <div id="shortcuts-overlay" class="shortcuts-overlay" role="dialog" aria-label="Keyboard shortcuts">
+  <div id="shortcuts-overlay" class="shortcuts-overlay" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
     <div class="shortcuts-modal">
       <div class="shortcuts-title">KEYBOARD SHORTCUTS</div>
       <div class="shortcuts-grid">
@@ -202,7 +206,7 @@
     <div class="modal-panel" role="dialog" aria-modal="true" aria-label="Settings">
       <div class="modal-header">
         <span class="modal-title">SETTINGS</span>
-        <button id="settings-close" class="modal-close" title="Close">✕</button>
+        <button id="settings-close" class="modal-close" title="Close" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
 

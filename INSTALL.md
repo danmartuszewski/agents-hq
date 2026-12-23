@@ -13,7 +13,7 @@ Hand this file to your agent: **"Follow `INSTALL.md` in this repo to install Age
 Run, in order. If any fails, stop and report the error to the user.
 
 ```bash
-node --version    # require v18+
+node --version    # require v20.19+
 npm --version
 ```
 
@@ -55,7 +55,7 @@ mkdir -p "$HOME/.claude"
 [ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
 ```
 
-Merge the seven hook entries below into `$SETTINGS` under the `hooks` key. **Do not overwrite** other unrelated keys the user already has. If the user already has hooks for the same events, append rather than replace, and tell the user what you appended.
+Merge the eight hook entries below into `$SETTINGS` under the `hooks` key. **Do not overwrite** other unrelated keys the user already has. If the user already has hooks for the same events, append rather than replace, and tell the user what you appended.
 
 Hooks to add (replace `{{REPO_PATH}}` with the value from step 2):
 
@@ -64,6 +64,7 @@ Hooks to add (replace `{{REPO_PATH}}` with the value from step 2):
   "hooks": {
     "PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": "node {{REPO_PATH}}/.claude/hooks/agent-tracker.js PreToolUse"}]}],
     "PostToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": "node {{REPO_PATH}}/.claude/hooks/agent-tracker.js PostToolUse"}]}],
+    "PostToolUseFailure": [{"matcher": "", "hooks": [{"type": "command", "command": "node {{REPO_PATH}}/.claude/hooks/agent-tracker.js PostToolUseFailure"}]}],
     "SubagentStart": [{"matcher": "", "hooks": [{"type": "command", "command": "node {{REPO_PATH}}/.claude/hooks/agent-tracker.js SubagentStart"}]}],
     "SubagentStop": [{"matcher": "", "hooks": [{"type": "command", "command": "node {{REPO_PATH}}/.claude/hooks/agent-tracker.js SubagentStop"}]}],
     "Notification": [{"matcher": "", "hooks": [{"type": "command", "command": "node {{REPO_PATH}}/.claude/hooks/agent-tracker.js Notification"}]}],
@@ -110,7 +111,7 @@ If they want the server to autostart on login, point them to the **Auto-start on
 
 ## What this installs
 
-- Seven Claude Code hooks in `~/.claude/settings.json` (PreToolUse, PostToolUse, SubagentStart, SubagentStop, Notification, UserPromptSubmit, Stop)
+- Eight Claude Code hooks in `~/.claude/settings.json` (PreToolUse, PostToolUse, PostToolUseFailure, SubagentStart, SubagentStop, Notification, UserPromptSubmit, Stop)
 - A background Node server on port 3141 serving the dashboard
 - No global packages, no system files modified
 
@@ -122,4 +123,4 @@ If they want the server to autostart on login, point them to the **Auto-start on
 
 ## Uninstall
 
-Remove the seven hook entries from `~/.claude/settings.json` and kill the server (`lsof -ti:3141 -sTCP:LISTEN | xargs kill`). The repo directory can then be deleted.
+Remove the eight hook entries from `~/.claude/settings.json` and kill the server (`lsof -ti:3141 -sTCP:LISTEN | xargs kill`). The repo directory can then be deleted.

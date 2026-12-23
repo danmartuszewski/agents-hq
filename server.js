@@ -107,6 +107,7 @@ function getRegistryArray() {
 }
 
 // Persistent global activity log
+const recentActivity = () => activityLog.slice(-50);   // all the dashboard shows
 let activityLog = [];
 function loadActivityLog() {
   try {
@@ -140,19 +141,29 @@ function rebuildRegistryFromDisk() {
 }
 rebuildRegistryFromDisk();
 
-// Append to per-agent event log stored in state file
-function appendAgentEventLog(filePath, entry) {
-  let data = {};
-  try { data = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { return; }
-  if (!data.eventLog) data.eventLog = [];
-  data.eventLog.push(entry);
-  if (data.eventLog.length > 200) data.eventLog.splice(0, data.eventLog.length - 200);
-  // Also persist tool counts
+// State file for an agent id: unique but filesystem-safe.
+function stateFilePath(id) {
+  return path.join(STATE_DIR, `${id.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`);
+}
+
+// Messages are often addressed by name ("researcher") rather than agent id. Map
+// the name to an agent of the sender's session when that is unambiguous.
+function resolveRecipient(to, sender) {
+  if (!to || agentRegistry[to]) return to || '';
+  const matches = getRegistryArray().filter(a =>
+    a.agentType === to && a.agentId !== sender.agentId && a.sessionId === sender.sessionId);
+  return matches.length === 1 ? matches[0].agentId : to;
+}
+
+// Add an entry to an agent's event log and tool counts (caller saves the state).
+function addAgentEvent(state, entry) {
+  if (!state.eventLog) state.eventLog = [];
+  state.eventLog.push(entry);
+  if (state.eventLog.length > 200) state.eventLog.splice(0, state.eventLog.length - 200);
   if (entry.tool) {
-    if (!data.toolCounts) data.toolCounts = {};
-    data.toolCounts[entry.tool] = (data.toolCounts[entry.tool] || 0) + 1;
+    if (!state.toolCounts) state.toolCounts = {};
+    state.toolCounts[entry.tool] = (state.toolCounts[entry.tool] || 0) + 1;
   }
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
 }
 
 // Same-browser guard for the whole dashboard (HTTP + WebSocket). A foreign
@@ -184,7 +195,10 @@ app.use((req, res, next) => {
 // Always revalidate static assets (ETag makes this cheap) so a redeploy of
 // app.js / style.css is picked up immediately instead of a stale cached copy.
 app.use(express.static('public', { setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache') }));
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));   // SubagentStop carries the whole tool history
+// Express 5 leaves req.body undefined when a request has no parseable body; the
+// handlers below (and in voice.js) destructure it, so default to an empty object.
+app.use((req, res, next) => { if (req.body === undefined) req.body = {}; next(); });
 
 // Serve agent registry
 app.get('/api/config', (req, res) => {
@@ -204,11 +218,9 @@ app.get('/api/messages', (req, res) => {
 
 // Update agent status via HTTP
 app.post('/api/agent/:id/status', (req, res) => {
-  const id = decodeURIComponent(req.params.id);
-  const { status, currentTask, currentTool, agentType, agentId, lastMessage, cwd, sessionId, parentAgentId, hookEvent, toolDetail, toolName: postToolName, transcriptTools, awaitingUser, awaitingMessage, finishedMessage, voiceTurn } = req.body;
-  // Sanitize for filename: keep uniqueness but make filesystem-safe
-  const safeFilename = id.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const filePath = path.join(STATE_DIR, `${safeFilename}.json`);
+  const id = req.params.id;
+  const { status, currentTask, currentTool, agentType, agentId, lastMessage, cwd, sessionId, parentAgentId, hookEvent, toolDetail, toolName: postToolName, transcriptTools, toolUseId, durationMs, awaitingUser, awaitingMessage, finishedMessage, voiceTurn } = req.body;
+  const filePath = stateFilePath(id);
 
   // Ensure agent exists in registry (auto-register if needed)
   // But don't create new entries for agents going offline - they're already gone
@@ -226,13 +238,14 @@ app.post('/api/agent/:id/status', (req, res) => {
   // Tool timing
   let lastToolDuration = null;
   if (hookEvent === 'PreToolUse' && currentTool) {
-    agentToolTimers[id] = { tool: currentTool, startTime: Date.now() };
+    // Keyed by tool call, so tools running in parallel don't share a timer.
+    (agentToolTimers[id] ||= {})[toolUseId || currentTool] = Date.now();
   } else if (hookEvent === 'PostToolUse') {
-    const timer = agentToolTimers[id];
-    if (timer) {
-      lastToolDuration = Date.now() - timer.startTime;
-      delete agentToolTimers[id];
-    }
+    const timers = agentToolTimers[id] || {};
+    const key = toolUseId || postToolName;
+    if (Number.isFinite(durationMs)) lastToolDuration = durationMs;
+    else if (timers[key]) lastToolDuration = Date.now() - timers[key];
+    delete timers[key];
   }
 
   let existing = {};
@@ -265,6 +278,9 @@ app.post('/api/agent/:id/status', (req, res) => {
     lastActivity: new Date().toISOString(),
     sessionStart
   };
+
+  // A subagent that finished its job is not a crash (see notifyAgentEvent in app.js).
+  const endedNormally = hookEvent === 'SubagentStop';
 
   if (parentAgentId) updated.parentAgentId = parentAgentId;
   if (lastMessage) updated.lastMessage = lastMessage;
@@ -328,8 +344,7 @@ app.post('/api/agent/:id/status', (req, res) => {
     updated.awaitingMessage = awaitingMessage || updated.awaitingMessage || '';
     updated.awaitingSince = existing.awaitingUser ? (existing.awaitingSince || new Date().toISOString()) : new Date().toISOString();
     // Classify: permission asks always "attention". Idle waits after Stop are "finished".
-    const msg = (awaitingMessage || '').toLowerCase();
-    const isPermission = msg.includes('permission');
+    const isPermission = isPermissionRequest(awaitingMessage);
     const wasFinished = !!existing.finishedTurn;
     if (isPermission) {
       updated.awaitingKind = 'attention';
@@ -340,6 +355,7 @@ app.post('/api/agent/:id/status', (req, res) => {
     }
   } else if (
     awaitingUser === false ||
+    hookEvent === 'Stop' ||
     hookEvent === 'UserPromptSubmit' ||
     hookEvent === 'PreToolUse' ||
     hookEvent === 'PostToolUse'
@@ -353,48 +369,41 @@ app.post('/api/agent/:id/status', (req, res) => {
     }
   }
 
-  fs.writeFileSync(filePath, JSON.stringify(updated, null, 2));
-
   // Persist log entries
   const oldStatus = existing.status || 'offline';
   const newStatus = updated.status;
   const now = new Date().toISOString();
   if (oldStatus !== newStatus || (hookEvent === 'PreToolUse' && currentTool)) {
     const logEntry = { time: now, agentId: id, oldStatus, newStatus, tool: currentTool || null, task: (toolDetail && toolDetail.summary) || currentTask || null };
+    if (endedNormally) logEntry.ended = true;
     appendActivityLog(logEntry);
-    appendAgentEventLog(filePath, logEntry);
+    addAgentEvent(updated, logEntry);
   }
   if (hookEvent === 'Notification') {
     const logEntry = { time: now, agentId: id, type: 'attention', message: awaitingMessage || '' };
     appendActivityLog(logEntry);
-    appendAgentEventLog(filePath, logEntry);
+    addAgentEvent(updated, logEntry);
   }
 
-  // Persist retroactive subagent tool history from transcript
-  if (hookEvent === 'SubagentStop' && transcriptTools && transcriptTools.length > 0) {
-    // Append transcript tools to agent's event log and tool counts
-    let data = {};
-    try { data = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch {}
-    if (!data.eventLog) data.eventLog = [];
-    if (!data.toolCounts) data.toolCounts = {};
+  // Fill in the subagent's tool history from its transcript, unless its tool
+  // hooks already reported it live (adding it again would double every count).
+  if (endedNormally && !existing.toolCounts && transcriptTools && transcriptTools.length > 0) {
     for (const t of transcriptTools) {
-      const entry = { time: t.timestamp || now, agentId: id, oldStatus: 'active', newStatus: 'active', tool: t.tool, task: t.detail ? t.detail.summary : null };
-      data.eventLog.push(entry);
-      data.toolCounts[t.tool] = (data.toolCounts[t.tool] || 0) + 1;
+      addAgentEvent(updated, { time: t.timestamp || now, agentId: id, oldStatus: 'active', newStatus: 'active', tool: t.tool, task: t.detail ? t.detail.summary : null });
     }
-    if (data.eventLog.length > 200) data.eventLog.splice(0, data.eventLog.length - 200);
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
     // Also add summary to global activity log
     appendActivityLog({ time: now, agentId: id, type: 'transcript', toolCount: transcriptTools.length });
     broadcast({ type: 'subagent_tools', agentId: id, tools: transcriptTools });
   }
+
+  fs.writeFileSync(filePath, JSON.stringify(updated, null, 2));
 
   // Detect inter-agent messages (SendMessage via PreToolUse)
   if (hookEvent === 'PreToolUse' && currentTool === 'SendMessage' && toolDetail && toolDetail.meta) {
     const msgEntry = {
       time: new Date().toISOString(),
       fromId: id,
-      toId: toolDetail.meta.recipient || '',
+      toId: resolveRecipient(toolDetail.meta.recipient, agent),
       type: toolDetail.meta.msgType || 'message',
       summary: toolDetail.meta.summary || '',
       content: (toolDetail.meta.content || '').substring(0, 300)
@@ -410,6 +419,7 @@ app.post('/api/agent/:id/status', (req, res) => {
     broadcast({ type: 'config_update', config: getRegistryArray() });
   }
 
+  queueStateBroadcast(filePath);
   res.json(updated);
 });
 
@@ -435,7 +445,8 @@ let ttsHold = false;        // voice reply-window hold: block queue advancement 
                             // exclusive audio states, so the mic never hears TTS)
 let ttsRendering = false;   // a `say -o` render is in progress
 let ttsWatchdog = null;     // stall guard if no client ever reports "done"
-let ttsSeq = 0;
+let ttsSeq = Date.now();    // ids stay unique across restarts, so an open tab never
+                            // mistakes a new line for one it already played
 
 // Set by the voice reply-window (client) via /api/voice/hold, or synchronously by
 // the server when a reply finishes while auto-reply is armed (see advanceCurrent).
@@ -577,10 +588,7 @@ function speakVoiceSystem(text, opts = {}) {
     voiceSystem: true
   };
   if (typeof opts.onDonePlaying === 'function') ttsDoneCallbacks.set(item.id, opts.onDonePlaying);
-  // Insert behind earlier priority items but ahead of normal items.
-  let idx = 0;
-  while (idx < ttsQueue.length && ttsQueue[idx].priority) idx++;
-  ttsQueue.splice(idx, 0, item);
+  enqueueAfterPriority(item);
   playNextTts();
   broadcastTtsState();
   return item.id;
@@ -598,13 +606,19 @@ function parseSayVoices(out) {
   });
   return voices;
 }
+let sayVoices = [];   // cached: listing voices takes over half a second
 function loadValidVoices() {
   let child;
   try { child = spawn('say', ['-v', '?']); } catch { return; }
   let out = '';
   child.stdout.on('data', d => { out += d; });
   child.on('error', () => {});
-  child.on('close', () => { validVoiceNames = new Set(parseSayVoices(out).map(v => v.name)); });
+  child.on('close', () => {
+    const voices = parseSayVoices(out);
+    if (voices.length === 0) return;
+    sayVoices = voices;
+    validVoiceNames = new Set(voices.map(v => v.name));
+  });
 }
 loadValidVoices();
 
@@ -971,7 +985,6 @@ function ttsSnapshot() {
 function broadcastTtsState() { broadcast(ttsSnapshot()); }
 
 // Audio files are cache entries now (LRU-evicted), so we don't delete them per item.
-function cleanupAudio() { /* no-op: handled by evictCache */ }
 
 // Summarize + render an item to audio, memoized on the item (used for pre-render).
 // The in-flight promise is memoized, not just the result: prerenderNext() often
@@ -1018,8 +1031,8 @@ function dropQueuedForAgent(agentId) {
 
 // Finish the current item (client reported done, skipped, or watchdog) and move on.
 function advanceCurrent(id) {
+  if (id !== undefined && (!ttsCurrentItem || ttsCurrentItem.id !== id)) return; // stale done
   if (ttsWatchdog) { clearTimeout(ttsWatchdog); ttsWatchdog = null; }
-  if (id !== undefined && ttsCurrentItem && ttsCurrentItem.id !== id) return; // stale done
   // Fire any terminal-state callback registered for this item (voice bridge).
   fireTtsDone(ttsCurrentItem);
   // A genuine agent reply just finished playing (not a protected voice-system
@@ -1037,11 +1050,17 @@ function advanceCurrent(id) {
     // UserPromptSubmit drop the still-queued summary via dropQueuedForAgent.)
     try { voice.flushPending(finished.agentId); } catch {}
   }
-  cleanupAudio(ttsCurrentItem);
   ttsCurrentItem = null;
   ttsSpeaking = false;
   broadcastTtsState();
   playNextTts();
+}
+
+// Insert behind the priority items but ahead of the normal ones.
+function enqueueAfterPriority(item) {
+  let idx = 0;
+  while (idx < ttsQueue.length && ttsQueue[idx].priority) idx++;
+  ttsQueue.splice(idx, 0, item);
 }
 
 async function playNextTts() {
@@ -1054,15 +1073,23 @@ async function playNextTts() {
 
   // Summarize + render (or reuse the pre-rendered result from prerenderNext).
   const prep = await prepareItem(item);
+  // Pause the user's music/video before the voice starts.
+  if (prep && ttsCurrentItem === item && !ttsPaused && !ttsHold) await maybePauseOtherMedia(item);
   ttsRendering = false;
 
-  if (ttsCurrentItem !== item) { setImmediate(playNextTts); return; }   // superseded by stop/skip
+  // Stop, skip, pause or a reply-window hold may have arrived during the awaits.
+  if (ttsCurrentItem !== item) { setImmediate(playNextTts); return; }
   // Prep failed: still fire its done-callback, so a voice confirmation that
   // couldn't render doesn't silently strand the utterance it announces.
   if (!prep) { fireTtsDone(item); ttsCurrentItem = null; setImmediate(playNextTts); return; }
 
   if (prep.preview) item.preview = prep.preview;
-  await maybePauseOtherMedia(item);   // pause the user's music/video before the voice starts
+  if (ttsPaused || ttsHold) {   // back to the front of its class; resume/release plays it
+    ttsCurrentItem = null;
+    if (item.priority) ttsQueue.unshift(item); else enqueueAfterPriority(item);
+    broadcastTtsState();
+    return;
+  }
   item.audioUrl = prep.url;
   ttsSpeaking = true;
   // Sweep-proof "last spoken instance" record for voice routing. ORGANIC agent
@@ -1101,10 +1128,7 @@ app.post('/api/speak', (req, res) => {
     priority: !!priority || !!listen
   };
   if (item.priority) {
-    // Jump ahead of normal items but stay FIFO behind earlier priority items.
-    let idx = 0;
-    while (idx < ttsQueue.length && ttsQueue[idx].priority) idx++;
-    ttsQueue.splice(idx, 0, item);
+    enqueueAfterPriority(item);
   } else {
     ttsQueue.push(item);
   }
@@ -1173,9 +1197,7 @@ app.post('/api/speak/replay', (req, res) => {
     priority: true,             // the user asked to hear it now
     replay: true
   };
-  let idx = 0;
-  while (idx < ttsQueue.length && ttsQueue[idx].priority) idx++;
-  ttsQueue.splice(idx, 0, item);
+  enqueueAfterPriority(item);
   playNextTts();
   broadcastTtsState();
   res.json({ ok: true, id: item.id });
@@ -1225,7 +1247,6 @@ app.post('/api/speak/stop', (req, res) => {
   ttsQueue.length = 0;
   ttsPaused = false;
   ttsDoneCallbacks.clear();   // discarded items' callbacks won't fire
-  cleanupAudio(ttsCurrentItem);
   ttsCurrentItem = null;
   ttsSpeaking = false;
   broadcastTtsState();
@@ -1236,7 +1257,7 @@ app.post('/api/speak/stop', (req, res) => {
 // Pause/resume — the browser pauses the <audio>; the server just holds the queue
 // and reflects the flag so the panel and other tabs stay in sync.
 app.post('/api/speak/pause', (req, res) => {
-  if (ttsSpeaking && !ttsPaused) {
+  if (ttsCurrentItem && !ttsPaused) {   // playing, or still being rendered
     ttsPaused = true;
     if (ttsWatchdog) { clearTimeout(ttsWatchdog); ttsWatchdog = null; }
     broadcastTtsState();
@@ -1267,6 +1288,11 @@ app.post('/api/speak/remove', (req, res) => {
 app.get('/api/voices', (req, res) => {
   if (resolveTtsEngine() === 'openai') {
     return res.json(OPENAI_VOICES.map(name => ({ name, lang: 'en' })));
+  }
+  if (sayVoices.length > 0) {
+    res.json(sayVoices);
+    loadValidVoices();   // pick up newly installed voices for the next request
+    return;
   }
   let child;
   try { child = spawn('say', ['-v', '?']); } catch { return res.json([]); }
@@ -1304,81 +1330,74 @@ app.post('/api/config/keys', (req, res) => {
 
 // Clear the voice-stale badge for a session (manual dismiss, or on reopen).
 app.post('/api/agent/:id/voice-stale-dismiss', (req, res) => {
-  const id = decodeURIComponent(req.params.id);
-  const safeFilename = id.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const filePath = path.join(STATE_DIR, `${safeFilename}.json`);
+  const id = req.params.id;
+  const filePath = stateFilePath(id);
   try {
     const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     delete data.voiceStale;
     delete data.voiceStaleEscalated;
     fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
-    broadcast({ type: 'update', agent: data });
+    broadcastStateFile(filePath);
     return res.json({ ok: true });
   } catch { return res.json({ ok: false }); }
 });
+
+// Dismiss a pending alert (e.g. the session was closed at the prompt). The
+// normal idle/offline timeouts apply again afterwards.
+app.post('/api/agent/:id/attention-dismiss', (req, res) => {
+  const filePath = stateFilePath(req.params.id);
+  try {
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    data.awaitingUser = false;
+    delete data.awaitingMessage;
+    delete data.awaitingSince;
+    delete data.awaitingKind;
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
+    broadcastStateFile(filePath);
+    return res.json({ ok: true });
+  } catch { return res.json({ ok: false }); }
+});
+
+// Delete the given agents ([id, state] pairs) everywhere and tell the clients.
+function removeAgents(entries) {
+  if (entries.length === 0) return;
+  const removedIds = new Set();
+  for (const [id, state] of entries) {
+    try { fs.unlinkSync(path.join(STATE_DIR, state._filename || `${id}.json`)); } catch {}
+    delete agentRegistry[id];
+    delete agentToolTimers[id];
+    removedIds.add(id);
+  }
+  activityLog = activityLog.filter(e => !removedIds.has(e.agentId));
+  purgeSpokenHistory(e => removedIds.has(e.agentId));
+  saveActivityLog();
+  broadcast(initMessage());
+}
 
 // Remove offline agents (keeps active/idle ones)
 // Optional query param: ?olderThan=ms (only remove agents offline longer than this)
 app.post('/api/cleanup/offline-agents', (req, res) => {
   const olderThan = parseInt(req.query.olderThan) || 0;
   const now = Date.now();
-  const states = readAllStates();
-  let removed = 0;
-  const removedIds = new Set();
-  for (const [id, state] of Object.entries(states)) {
-    if (state.status === 'offline') {
-      if (olderThan > 0) {
-        const elapsed = now - new Date(state.lastActivity).getTime();
-        if (elapsed < olderThan) continue;
-      }
-      const filename = state._filename || `${id}.json`;
-      try { fs.unlinkSync(path.join(STATE_DIR, filename)); } catch {}
-      delete agentRegistry[id];
-      removedIds.add(id);
-      removed++;
-    }
-  }
-  if (removed > 0) {
-    activityLog = activityLog.filter(e => !removedIds.has(e.agentId));
-    purgeSpokenHistory(e => removedIds.has(e.agentId));
-    saveActivityLog();
-    broadcast({ type: 'init', config: getRegistryArray(), states: readAllStates(), activityLog });
-  }
-  res.json({ ok: true, removed });
+  const stale = Object.entries(readAllStates()).filter(([, state]) =>
+    state.status === 'offline'
+    && !(olderThan > 0 && now - new Date(state.lastActivity).getTime() < olderThan));
+  removeAgents(stale);
+  res.json({ ok: true, removed: stale.length });
 });
 
 // Remove inactive projects (all agents in a project are offline)
 app.post('/api/cleanup/offline-projects', (req, res) => {
-  const states = readAllStates();
-  // Group by project
   const projects = {};
-  for (const [id, state] of Object.entries(states)) {
-    const agent = agentRegistry[id];
-    const project = (agent && agent.project) || state.project || 'unknown';
-    if (!projects[project]) projects[project] = [];
-    projects[project].push({ id, state });
+  for (const [id, state] of Object.entries(readAllStates())) {
+    const project = agentRegistry[id]?.project || state.project || 'unknown';
+    (projects[project] ||= []).push([id, state]);
   }
-  let removed = 0;
-  const removedIds = new Set();
-  for (const [project, agents] of Object.entries(projects)) {
-    const allOffline = agents.every(a => a.state.status === 'offline');
-    if (allOffline) {
-      for (const { id, state } of agents) {
-        const filename = state._filename || `${id}.json`;
-        try { fs.unlinkSync(path.join(STATE_DIR, filename)); } catch {}
-        delete agentRegistry[id];
-        removedIds.add(id);
-        removed++;
-      }
-    }
-  }
-  if (removed > 0) {
-    activityLog = activityLog.filter(e => !removedIds.has(e.agentId));
-    purgeSpokenHistory(e => removedIds.has(e.agentId));
-    saveActivityLog();
-    broadcast({ type: 'init', config: getRegistryArray(), states: readAllStates(), activityLog });
-  }
-  res.json({ ok: true, removed });
+  const inactive = Object.values(projects)
+    .filter(agents => agents.every(([, state]) => state.status === 'offline'))
+    .flat();
+  removeAgents(inactive);
+  res.json({ ok: true, removed: inactive.length });
 });
 
 // Clear all agent states
@@ -1420,12 +1439,16 @@ function readAllStates() {
   return states;
 }
 
+// Full snapshot for clients (without the internal _filename).
+function initMessage() {
+  const states = readAllStates();
+  for (const s of Object.values(states)) delete s._filename;
+  return { type: 'init', config: getRegistryArray(), states, activityLog: recentActivity() };
+}
+
 // WebSocket: send full state on connect, then diffs
 wss.on('connection', (ws) => {
-  const states = readAllStates();
-  // Strip internal _filename before sending to client
-  for (const s of Object.values(states)) delete s._filename;
-  ws.send(JSON.stringify({ type: 'init', config: getRegistryArray(), states, activityLog }));
+  ws.send(JSON.stringify(initMessage()));
   // Also send message history
   ws.send(JSON.stringify({ type: 'message_history', messages: messageLog }));
   // Current speech-queue state
@@ -1453,24 +1476,56 @@ fs.mkdirSync(STATE_DIR, { recursive: true });
 
 const watcher = chokidar.watch(STATE_DIR, {
   ignoreInitial: true,
-  usePolling: true,
-  interval: 300,
+  backend: 'polling',
+  pollingInterval: 300,
   awaitWriteFinish: { stabilityThreshold: 100, pollInterval: 50 }
 });
 
-function handleFileChange(filePath) {
+// Every state change reaches the clients through here. The status endpoint calls
+// it directly for speed; the watcher covers files written by others (such as
+// scripts/report-status.sh) and skips content that was already sent.
+const lastBroadcast = new Map();   // file name -> raw JSON last sent
+
+function broadcastStateFile(filePath) {
   if (!filePath.endsWith('.json')) return;
   try {
-    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    broadcast({ type: 'update', agent: data });
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const name = path.basename(filePath);
+    if (lastBroadcast.get(name) === raw) return;
+    const agent = JSON.parse(raw);
+    lastBroadcast.set(name, raw);
+    broadcast({ type: 'update', agent });
   } catch (e) {
-    // skip
+    // removed or half-written: the watcher reports the next change
   }
 }
 
-watcher.on('change', handleFileChange);
-watcher.on('add', handleFileChange);
+// Coalesce bursts of hook events per agent into one update with the latest state.
+const BROADCAST_DELAY_MS = 50;
+const pendingBroadcasts = new Set();
+function queueStateBroadcast(filePath) {
+  if (pendingBroadcasts.has(filePath)) return;
+  pendingBroadcasts.add(filePath);
+  setTimeout(() => {
+    pendingBroadcasts.delete(filePath);
+    broadcastStateFile(filePath);
+  }, BROADCAST_DELAY_MS);
+}
+
+watcher.on('change', broadcastStateFile);
+watcher.on('add', broadcastStateFile);
+watcher.on('unlink', (filePath) => lastBroadcast.delete(path.basename(filePath)));
 watcher.on('error', (err) => console.error('Watcher error:', err));
+
+function isPermissionRequest(message) {
+  return /permission|approval/i.test(message || '');
+}
+
+// A permission request blocks the session until the user answers, so silence
+// there is expected and must not time out.
+function isAwaitingPermission(state) {
+  return !!state.awaitingUser && state.awaitingKind === 'attention' && isPermissionRequest(state.awaitingMessage);
+}
 
 // Heartbeat sweep: infer idle/offline for agents with no explicit stop event
 const IDLE_AFTER_MS = 60 * 1000;     // 60s no activity -> idle
@@ -1479,14 +1534,13 @@ const OFFLINE_AFTER_MS = 5 * 60 * 1000; // 5min no activity -> offline
 setInterval(() => {
   const now = Date.now();
   const states = readAllStates();
-  let changed = false;
 
   for (const [id, state] of Object.entries(states)) {
     if (state.status === 'offline') continue;
     const elapsed = now - new Date(state.lastActivity).getTime();
 
     let newStatus = null;
-    if (elapsed >= OFFLINE_AFTER_MS && state.status !== 'offline') {
+    if (elapsed >= OFFLINE_AFTER_MS && !isAwaitingPermission(state)) {
       newStatus = 'offline';
     } else if (elapsed >= IDLE_AFTER_MS && state.status === 'active') {
       newStatus = 'idle';
@@ -1514,11 +1568,10 @@ setInterval(() => {
       delete state._filename;
       const filePath = path.join(STATE_DIR, filename);
       try {
-        fs.writeFileSync(filePath, JSON.stringify(state, null, 2));
         const logEntry = { time: new Date().toISOString(), agentId: id, oldStatus, newStatus, tool: null, task: null };
+        addAgentEvent(state, logEntry);
+        fs.writeFileSync(filePath, JSON.stringify(state, null, 2));
         appendActivityLog(logEntry);
-        appendAgentEventLog(filePath, logEntry);
-        changed = true;
       } catch {}
     }
   }

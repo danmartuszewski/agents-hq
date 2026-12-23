@@ -359,7 +359,8 @@ function mountVoice(app, express, serverApi) {
   function isBusy(agentId, sessionId, states) {
     if (injectionLocks.has(agentId)) return { busy: true, why: 'lock' };
     const st = states[agentId];
-    if (st && st.status === 'active') return { busy: true, why: 'state-active' };
+    // A finished turn stays 'active' until the idle sweep, but can take a message.
+    if (st && st.status === 'active' && !st.finishedTurn) return { busy: true, why: 'state-active' };
     const ls = liveStatus(sessionId);
     if (ls.busy) return { busy: true, why: 'live-running' };
     return { busy: false };
